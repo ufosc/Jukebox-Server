@@ -90,7 +90,7 @@ tasks:
       - docker-compose down --remove-orphans -v
 
   clean:network:
-    desc: "Remove container and volumes for network mode"
+    desc: 'Stop containers and remove volumes'
     cmds:
       - docker-compose -f docker-compose.network.yml down --remove-orphans -v
 

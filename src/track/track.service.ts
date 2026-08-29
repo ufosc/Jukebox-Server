@@ -2,11 +2,12 @@ import { Injectable } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { plainToInstance } from 'class-transformer'
 import { AccountLinkService } from 'src/jukebox/account-link/account-link.service'
-import { JukeboxSearchDto } from 'src/jukebox/dto/jukebox-search.dto'
+import { JukeboxSearchDto, TrackSearchPageDto } from 'src/jukebox/dto/jukebox-search.dto'
 import { SpotifyService } from 'src/spotify/spotify.service'
 import { Repository } from 'typeorm'
 import { CreateTrackDto, TrackDto } from './dto/track.dto'
 import { Track } from './entities/track.entity'
+import { MaxInt } from '@spotify/web-api-ts-sdk'
 
 @Injectable()
 export class TrackService {
@@ -37,9 +38,18 @@ export class TrackService {
     return plainToInstance(TrackDto, track)
   }
 
-  async searchTracks(jukeboxId: number, searchQuery: JukeboxSearchDto): Promise<TrackDto> {
+  async searchTracks(
+    jukeboxId: number,
+    searchQuery: JukeboxSearchDto,
+    searchPage: TrackSearchPageDto,
+  ): Promise<TrackDto> {
     const link = await this.accountLinkService.getActiveAccount(jukeboxId)
-    const search = await this.spotifyService.searchTracks(link.spotify_account, searchQuery)
+    const search = await this.spotifyService.searchTracks(
+      link.spotify_account,
+      searchQuery,
+      searchPage.row as MaxInt<50>,
+      searchPage.page,
+    )
     return plainToInstance(TrackDto, search)
   }
 
@@ -58,6 +68,12 @@ export class TrackService {
   // remove(id: number) {
   //   return `This action removes a #${id} track`
   // }
+
+  async getCurrentTrack(jukeboxId: number): Promise<TrackDto | undefined> {
+    const accountLink = await this.accountLinkService.getActiveAccount(jukeboxId)
+    const result = await this.spotifyService.getCurrentTrack(accountLink.spotify_account)
+    return result
+  }
 
   /**
    * Get local reference to a track using the track's
@@ -83,6 +99,7 @@ export class TrackService {
       )
       console.log('track details:', trackDetails)
       const releaseYear = new Date(trackDetails.album.release_date).getFullYear()
+      const imageUrl = trackDetails.album.images?.[0]?.url ?? null
       track = await this.create({
         release_year: releaseYear,
         spotify_id: spotifyId,
@@ -93,6 +110,7 @@ export class TrackService {
         duration_ms: trackDetails.duration_ms,
         is_explicit: trackDetails.explicit,
         preview_url: trackDetails.preview_url,
+        image_url: imageUrl,
       })
     }
     console.log('track:', track)

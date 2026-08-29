@@ -40,17 +40,7 @@ export class JukeboxGateway implements OnGatewayInit {
     private httpService: HttpService,
     private networkService: NetworkService,
   ) {}
-  // afterInit(server: Server) {
-  //   server.use(async (client: Socket, next) => {})
-  // }
-  // handleConnection(socket: Socket, ...args: any[]) {
-  //   console.log('class http:', this.httpService)
-  //   // let http = new HttpService()
-  //   // console.log('new http:', http)
 
-  // }
-
-  // @WebSocketServer() server: Server
   async afterInit(server: Server) {
     server.use(async (client: Socket, next) => {
       try {
@@ -138,6 +128,24 @@ export class JukeboxGateway implements OnGatewayInit {
     })
   }
 
+  async handleDisconnect(client: Socket) {
+    if (client['role'] !== 'admin') return
+
+    const jukeboxId = client.handshake.query?.club_id
+    if (!jukeboxId) return
+
+    try {
+      await this.playerService.setIsPlaying(+jukeboxId, false)
+      const playerState = await this.playerService.getPlayerState(+jukeboxId)
+      this.server.to(jukeboxId.toString()).emit('player-state-update', playerState)
+    } catch (err) {
+      console.log(
+        `[WS] Could not reset player state on disconnect for jukebox ${jukeboxId}:`,
+        err.message,
+      )
+    }
+  }
+
   @SubscribeMessage('player-join')
   async handlePlayerJoin(@ConnectedSocket() client: Socket, @MessageBody() payload: PlayerJoinDto) {
     if (client['role'] !== 'member' && client['role'] !== 'admin') {
@@ -145,10 +153,13 @@ export class JukeboxGateway implements OnGatewayInit {
     }
 
     const jukeboxId = payload.jukebox_id.toString()
-    console.log('Joining ', jukeboxId)
     await client.join(jukeboxId)
+
+    if (client['role'] === 'admin') {
+      await this.playerService.syncFromSpotify(+jukeboxId)
+    }
+
     const playerState = await this.playerService.getPlayerState(+jukeboxId)
-    console.log(playerState)
     this.server.to(jukeboxId).emit('player-join-success', playerState)
   }
 
@@ -157,7 +168,6 @@ export class JukeboxGateway implements OnGatewayInit {
     if (client['role'] !== 'admin') {
       throw new WsException('You are not authorized')
     }
-
     console.log('Player Available')
   }
 
@@ -166,7 +176,6 @@ export class JukeboxGateway implements OnGatewayInit {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: PlayerAuxUpdateDto,
   ) {
-    console.log('Received Player Aux Update:', payload)
     if (client['role'] !== 'admin') {
       throw new WsException('You are not authorized')
     }
@@ -176,60 +185,85 @@ export class JukeboxGateway implements OnGatewayInit {
 
     switch (action) {
       case 'played':
-        this.playerService.setIsPlaying(jukebox_id, true)
+        await this.playerService.setIsPlaying(jukebox_id, true)
         break
+
       case 'paused':
-        this.playerService.setIsPlaying(jukebox_id, false)
+        await this.playerService.setIsPlaying(jukebox_id, false)
         break
+
       case 'progress':
-        this.playerService.setCurrentProgress(jukebox_id, progress ?? 0)
+        // Pass duration_ms and session id so PlayerService can decide whether
+        // to trigger next track. The threshold check + pop happens there.
+        await this.playerService.setCurrentProgress(
+          jukebox_id,
+          progress ?? 0,
+          duration_ms,
+          session?.id,
+          payload.timestamp,
+        )
         break
+
       case 'changed_tracks':
         if (spotify_track && !spotify_track?.spotify_id) {
           throw new WsException('Track must have a spotify id')
         }
 
         if (!session) {
-          if (!spotify_track) {
-            // this.playerService.setCurrentSpotifyTrack(jukebox_id, null)
-          } else {
-            const track = await this.tracksService.getTrack(spotify_track?.spotify_id, jukebox_id)
+          if (spotify_track) {
+            const track = await this.tracksService.getTrack(spotify_track.spotify_id, jukebox_id)
             await this.playerService.setCurrentSpotifyTrack(jukebox_id, track)
           }
         } else {
-          // Check if next track was next in queue, if so pop it
+          // Check if the track that just started is the one we queued.
+          // If so, update state to reflect the queued track — but do NOT
+          // pop here, since the poller in PlayerService already did.
           let nextTrack: QueuedTrackDto | null
           try {
             nextTrack = await this.queueService.getNextTrack(session.id)
           } catch (err) {
-            if (err instanceof NotFoundException) {
-              nextTrack = null
-            } else throw new err()
+            nextTrack =
+              err instanceof NotFoundException
+                ? null
+                : (() => {
+                    throw err
+                  })()
           }
 
           if (nextTrack && nextTrack.track.spotify_id === spotify_track?.spotify_id) {
-            // Changed track was next from queue
-            const track = await this.queueService.popNextTrack(session.id)
-            await this.playerService.setCurrentQueuedTrack(jukebox_id, track)
-            await this.queueService.queueNextTrackToSpotify(jukebox_id, session.id)
+            // The poller already popped this and called playTrack. This changed_tracks
+            // event confirms Spotify switched. Nothing to do — state was already updated.
           } else if (spotify_track) {
-            // Changed track was outside of queue
+            // Track change came from outside the queue (manual skip, autoplay, etc.)
             const track = await this.tracksService.getTrack(spotify_track.spotify_id!, jukebox_id)
             await this.playerService.setCurrentSpotifyTrack(jukebox_id, track)
           }
         }
-
         break
+
       default:
         throw new WsException('Unknown Socket Player Action')
     }
 
     if (progress != null) {
-      this.playerService.setCurrentProgress(jukebox_id, progress, payload.timestamp)
+      // Only update progress field here if action was not 'progress'
+      // (to avoid double-writing and double-triggering)
+      if (action !== 'progress') {
+        await this.playerService.setCurrentProgress(
+          jukebox_id,
+          progress,
+          undefined,
+          undefined,
+          payload.timestamp,
+        )
+      }
     }
 
     const playerState = await this.playerService.getPlayerState(jukebox_id)
-    this.server.to(jukebox_id.toString()).emit('player-state-update', playerState)
+    const result = spotify_track
+      ? { ...playerState, spotify_track: { ...spotify_track } }
+      : playerState
+    this.server.to(jukebox_id.toString()).emit('player-state-update', result)
   }
 
   private handleConnectionRejection(client: Socket, loggingMessage: string, errorMessage: string) {

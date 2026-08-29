@@ -10,10 +10,12 @@ import { SpotifyAuthService } from './spotify-auth.service'
 import { SpotifyController } from './spotify.controller'
 import { SpotifyService } from './spotify.service'
 
+const SPOTIFY_API_TIMEOUT_MS = 10_000
+
 @Module({
   imports: [
     NetworkModule,
-    HttpModule,
+    HttpModule.register({ timeout: SPOTIFY_API_TIMEOUT_MS }),
     TypeOrmModule.forFeature([SpotifyAccount, AccountLink]),
     forwardRef(() => JukeboxModule), // Prevent circular dependency
   ],
